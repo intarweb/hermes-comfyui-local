@@ -41,9 +41,15 @@ image_gen:
   provider: comfyui          # select this backend
   comfyui:
     host: http://127.0.0.1:8188   # your ComfyUI server, used VERBATIM
-    workflow: flux_dev_txt2img    # optional; default is flux_dev_txt2img
+    workflow: z_image_turbo_txt2img   # optional; default is z_image_turbo_txt2img
     api_key: ""                   # optional
     timeout: 600                  # seconds
+    caption:                      # only needed for caption-driven workflows (Ideogram 4)
+      base_url: http://bifrost:8080/v1   # any OpenAI-compatible endpoint
+      model: vllm/Qwen3.8-27B
+      api_key: ${OPENAI_API_KEY}         # falls back to OPENAI_API_KEY
+      headers:                           # optional extra request headers
+        x-bf-passthrough-extra-params: "true"
 ```
 
 Every field can be overridden by an environment variable (precedence:
@@ -54,6 +60,7 @@ Every field can be overridden by an environment variable (precedence:
 | `COMFYUI_HOST` (or `COMFY_HOST`) | ComfyUI server URL |
 | `COMFYUI_API_KEY` (or `COMFY_CLOUD_API_KEY`) | optional API key (sent as `X-API-Key`) |
 | `COMFYUI_IMAGE_WORKFLOW` | workflow id to use |
+| `COMFYUI_CAPTION_BASE_URL` / `_MODEL` / `_API_KEY` | caption LLM for caption-driven workflows |
 
 > **The host is used exactly as configured.** This plugin never inspects
 > `/system_stats` argv to "discover" a launch port — ComfyUI may report an
@@ -66,15 +73,30 @@ Clean, comment-free API-format graphs in [`workflows/`](workflows):
 
 | id | model | notes |
 |---|---|---|
-| `flux_dev_txt2img` | Flux Dev (`UNETLoader` + `flux1-dev`) | **default** |
+| `z_image_turbo_txt2img` | Z-Image Turbo (int8) | **default** · 8 steps, ~7 s/image on an RTX 3090 |
+| `krea2_turbo_txt2img` | Krea 2 Turbo (int8) | photoreal, ~12 s · Krea 2 Community License |
+| `qwen_image_2_1_txt2img` | Qwen-Image 2.1 (int8) | strong prompt adherence, ~18 s |
+| `ideogram4_txt2img` | Ideogram 4 (int8) | best text/typography, ~40 s · needs `caption:` |
+| `flux_dev_txt2img` | Flux Dev (`UNETLoader` + `flux1-dev`) | legacy |
 | `sdxl_txt2img` | SDXL (`CheckpointLoaderSimple`) | needs an SDXL checkpoint |
 | `sd15_txt2img` | SD 1.5 | smallest / fastest |
+
+Model files are the Comfy-Org repackages (`Comfy-Org/z_image_turbo`, `Comfy-Org/Krea-2`,
+`Comfy-Org/Qwen-Image-2.1`, `Comfy-Org/Ideogram-4`); Ideogram 4 reuses Qwen-Image 2.1's
+`qwen3vl_8b_int8_convrot` text encoder and needs ComfyUI v0.36+.
+
+**Caption-driven workflows.** Ideogram 4 renders from a structured JSON caption,
+not free text; a thin prompt comes back as a "blocked" placeholder image. A
+workflow with a sidecar `<stem>.caption.txt` (system prompt, a `[USER]` marker,
+then `{{ratio}}` / `{{original_prompt}}` placeholders) is expanded through the
+`caption:` LLM before submission. `ideogram4_txt2img.caption.txt` is ComfyUI's
+official Ideogram 4 caption template (MIT, from `Comfy-Org/workflow_templates`).
 
 Drop your own API-format workflows in
 `~/.hermes/image_gen/comfyui/workflows/*.json` and select by filename stem. The
 plugin discovers the prompt / negative / latent-size / seed nodes automatically
-(`CLIPTextEncode`, `EmptyLatentImage`/`EmptySD3LatentImage`, `KSampler`/
-`RandomNoise`) and injects prompt, width/height, and seed at generate time.
+(`CLIPTextEncode`/`TextEncodeQwenImage21`, `EmptyLatentImage`/`EmptySD3LatentImage`/
+`EmptyFlux2LatentImage`/`Ideogram4Scheduler`, `KSampler`/`RandomNoise`) and injects prompt, width/height, and seed at generate time.
 
 ### Authoring note
 

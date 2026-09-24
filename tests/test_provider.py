@@ -16,7 +16,8 @@ _HOST = "http://comfy.test:8188"
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     for var in ("COMFYUI_HOST", "COMFY_HOST", "COMFYUI_API_KEY",
-                "COMFY_CLOUD_API_KEY", "COMFYUI_IMAGE_WORKFLOW"):
+                "COMFY_CLOUD_API_KEY", "COMFYUI_IMAGE_WORKFLOW", "COMFYUI_CAPTION_BASE_URL",
+                "COMFYUI_CAPTION_MODEL", "COMFYUI_CAPTION_API_KEY", "OPENAI_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     # default: no config
     monkeypatch.setattr(sys.modules["hermes_cli.config"], "load_config", lambda: {})
@@ -51,13 +52,16 @@ def test_env_overrides_config(plugin, monkeypatch):
 
 
 # --- model selection ------------------------------------------------------ #
-def test_default_model_is_flux(plugin):
-    assert plugin.ComfyUIImageGenProvider().default_model() == "flux_dev_txt2img"
+def test_default_model_is_z_image_turbo(plugin):
+    assert plugin.ComfyUIImageGenProvider().default_model() == "z_image_turbo_txt2img"
 
 
 def test_list_models_has_all_bundled(plugin):
     ids = {m["id"] for m in plugin.ComfyUIImageGenProvider().list_models()}
-    assert {"flux_dev_txt2img", "sdxl_txt2img", "sd15_txt2img"} <= ids
+    assert {
+        "flux_dev_txt2img", "sdxl_txt2img", "sd15_txt2img", "z_image_turbo_txt2img",
+        "krea2_turbo_txt2img", "qwen_image_2_1_txt2img", "ideogram4_txt2img",
+    } <= ids
 
 
 def test_resolve_model_requested_wins(plugin):
@@ -120,6 +124,47 @@ def test_generate_api_error_on_comfy_failure(plugin, monkeypatch):
     responses.add(responses.POST, f"{_HOST}/prompt", body="boom", status=500)
     res = plugin.ComfyUIImageGenProvider().generate("a cat", "square")
     assert res["success"] is False and res["error_type"] == "api_error"
+
+
+@responses.activate
+def test_generate_ideogram_expands_prompt_via_caption_llm(plugin, monkeypatch):
+    monkeypatch.setenv("COMFYUI_HOST", _HOST)
+    monkeypatch.setenv("COMFYUI_IMAGE_WORKFLOW", "ideogram4_txt2img")
+    monkeypatch.setattr(
+        sys.modules["hermes_cli.config"], "load_config",
+        lambda: {"image_gen": {"comfyui": {"caption": {
+            "base_url": "http://llm.test/v1", "model": "qwen", "api_key": "k",
+            "headers": {"x-bf-passthrough-extra-params": "true"}}}}},
+    )
+    caption = {"aspect_ratio": "4:3", "high_level_description": "A fox poster."}
+    responses.add(responses.POST, "http://llm.test/v1/chat/completions",
+                  json={"choices": [{"message": {"content": json.dumps(caption)}}]}, status=200)
+    responses.add(responses.GET, f"{_HOST}/system_stats", json={"ok": 1}, status=200)
+    responses.add(responses.POST, f"{_HOST}/prompt", json={"prompt_id": "ideo1234"}, status=200)
+    responses.add(responses.GET, f"{_HOST}/history/ideo1234", json={"ideo1234": {
+        "status": {"completed": True},
+        "outputs": {"10": {"images": [{"filename": "i.png", "subfolder": "", "type": "output"}]}}}},
+        status=200)
+    responses.add(responses.GET, f"{_HOST}/view", body=b"png", status=200)
+
+    res = plugin.ComfyUIImageGenProvider().generate("a fox poster", "landscape")
+
+    assert res["success"] is True
+    llm_req = next(c.request for c in responses.calls if "llm.test" in c.request.url)
+    llm_call = json.loads(llm_req.body)
+    assert "TARGET IMAGE ASPECT RATIO: 4:3" in llm_call["messages"][1]["content"]
+    assert "a fox poster" in llm_call["messages"][1]["content"]
+    assert llm_req.headers["x-bf-passthrough-extra-params"] == "true"
+    submitted = json.loads(next(c for c in responses.calls if c.request.url.endswith("/prompt")).request.body)["prompt"]
+    assert json.loads(submitted["5"]["inputs"]["text"]) == caption
+    assert submitted["7"]["inputs"]["width"] == 1024 and submitted["14"]["inputs"]["height"] == 768
+
+
+def test_generate_ideogram_without_caption_llm_is_config_error(plugin, monkeypatch):
+    monkeypatch.setenv("COMFYUI_IMAGE_WORKFLOW", "ideogram4_txt2img")
+    monkeypatch.setattr(plugin.ComfyUIClient, "check_server", lambda self: True)
+    res = plugin.ComfyUIImageGenProvider().generate("a fox", "square")
+    assert res["success"] is False and res["error_type"] == "config_error"
 
 
 # --- register() ----------------------------------------------------------- #

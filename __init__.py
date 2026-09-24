@@ -31,7 +31,9 @@ try:
         ComfyUIError,
         aspect_to_size,
         discover_workflows,
+        aspect_string,
         first_output_image,
+        generate_caption,
         infer_workflow_spec,
         inject_workflow,
         read_workflow,
@@ -42,7 +44,9 @@ except ImportError:  # pragma: no cover - exercised only outside a package conte
         ComfyUIError,
         aspect_to_size,
         discover_workflows,
+        aspect_string,
         first_output_image,
+        generate_caption,
         infer_workflow_spec,
         inject_workflow,
         read_workflow,
@@ -50,11 +54,9 @@ except ImportError:  # pragma: no cover - exercised only outside a package conte
 
 logger = logging.getLogger(__name__)
 
-# Flux is the default: it needs only the Flux stack (UNETLoader + flux1-dev,
-# the two CLIP encoders, and a VAE) — no checkpoint file — so it runs on servers
-# that have no SDXL/SD1.5 checkpoint installed. SDXL and SD 1.5 ship for hosts
-# that do have those checkpoints.
-DEFAULT_MODEL = "flux_dev_txt2img"
+# Z-Image Turbo is the default: 8 steps, ~7 s per 1024px image on an RTX 3090,
+# and its int8 build fits well inside 24 GB.
+DEFAULT_MODEL = "z_image_turbo_txt2img"
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
 _WORKFLOW_DIR = _PLUGIN_DIR / "workflows"
@@ -92,6 +94,28 @@ def _comfy_api_key() -> str:
     if env:
         return env
     return str(_load_comfy_config().get("api_key") or "")
+
+
+def _caption_config() -> Dict[str, Any]:
+    """LLM used to expand plain prompts for caption-driven workflows (Ideogram 4).
+
+    Precedence: COMFYUI_CAPTION_{BASE_URL,MODEL,API_KEY} env >
+    image_gen.comfyui.caption.* > OPENAI_API_KEY for the key.
+    """
+    cfg = _load_comfy_config().get("caption")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    headers = cfg.get("headers") if isinstance(cfg.get("headers"), dict) else {}
+    return {
+        "base_url": (os.environ.get("COMFYUI_CAPTION_BASE_URL") or str(cfg.get("base_url") or "")).strip(),
+        "model": (os.environ.get("COMFYUI_CAPTION_MODEL") or str(cfg.get("model") or "")).strip(),
+        "api_key": (
+            os.environ.get("COMFYUI_CAPTION_API_KEY")
+            or str(cfg.get("api_key") or "")
+            or os.environ.get("OPENAI_API_KEY")
+            or ""
+        ).strip(),
+        "headers": {str(k): str(v) for k, v in headers.items()},
+    }
 
 
 def _comfy_timeout() -> float:
@@ -173,7 +197,7 @@ class ComfyUIImageGenProvider(ImageGenProvider):
         return {
             "name": "ComfyUI (local)",
             "badge": "free · local",
-            "tag": "Text-to-image via a local ComfyUI server (Flux Dev / SDXL / SD 1.5)",
+            "tag": "Text-to-image via a local ComfyUI server (Z-Image Turbo, Krea 2, Qwen-Image 2.1, Ideogram 4, Flux, SDXL)",
             "env_vars": [
                 {
                     "key": "COMFYUI_HOST",
@@ -242,10 +266,44 @@ class ComfyUIImageGenProvider(ImageGenProvider):
             spec = infer_workflow_spec(workflow)
 
         width, height = aspect_to_size(aspect, int(spec.get("base_size", 1024)))
+        render_prompt = str(prompt).strip()
+        if spec.get("caption_template"):
+            cap = _caption_config()
+            if not cap["base_url"] or not cap["model"]:
+                return error_response(
+                    error=(
+                        f"Workflow {model_id} needs a caption LLM: set "
+                        "image_gen.comfyui.caption.base_url and .model"
+                    ),
+                    error_type="config_error",
+                    provider=self.name,
+                    model=model_id,
+                    prompt=prompt,
+                    aspect_ratio=aspect,
+                )
+            try:
+                render_prompt = generate_caption(
+                    Path(spec["caption_template"]).read_text(encoding="utf-8"),
+                    idea=render_prompt,
+                    ratio=aspect_string(width, height),
+                    base_url=cap["base_url"],
+                    model=cap["model"],
+                    api_key=cap["api_key"],
+                    extra_headers=cap["headers"],
+                )
+            except Exception as exc:
+                return error_response(
+                    error=f"Caption generation failed: {exc}",
+                    error_type="api_error",
+                    provider=self.name,
+                    model=model_id,
+                    prompt=prompt,
+                    aspect_ratio=aspect,
+                )
         try:
             prepared = inject_workflow(
                 workflow,
-                prompt=str(prompt).strip(),
+                prompt=render_prompt,
                 width=width,
                 height=height,
                 seed=kwargs.get("seed"),

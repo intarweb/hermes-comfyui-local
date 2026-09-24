@@ -186,3 +186,52 @@ def test_download_image_returns_bytes():
 def test_check_server_true_on_200():
     responses.add(responses.GET, f"{_HOST}/system_stats", json={"ok": 1}, status=200)
     assert cc.ComfyUIClient(_HOST).check_server() is True
+
+
+# --- newer model families ------------------------------------------------- #
+def test_infer_spec_qwen_image_2_1_uses_its_own_encoder():
+    spec = cc.infer_workflow_spec(_load("qwen_image_2_1_txt2img.json"))
+    assert spec["prompt"] == ("5", "prompt")
+    assert spec["negative"] == ("5", "negative_prompt")
+
+
+def test_infer_spec_ideogram_tracks_latent_and_scheduler_size():
+    spec = cc.infer_workflow_spec(_load("ideogram4_txt2img.json"))
+    assert set(n for n, _, _ in spec["size_nodes"]) == {"7", "14"}
+    wf = cc.inject_workflow(_load("ideogram4_txt2img.json"), prompt="{}", width=768,
+                            height=1024, seed=5, spec=spec)
+    assert wf["14"]["inputs"]["width"] == 768 and wf["14"]["inputs"]["height"] == 1024
+    assert wf["15"]["inputs"]["noise_seed"] == 5
+
+
+def test_discover_flags_caption_sidecar():
+    cat = cc.discover_workflows(_WF_DIR)
+    assert cat["ideogram4_txt2img"].get("caption_template")
+    assert not cat["z_image_turbo_txt2img"].get("caption_template")
+
+
+@pytest.mark.parametrize("w,h,expected", [(1024, 1024, "1:1"), (1024, 768, "4:3"), (768, 1024, "3:4")])
+def test_aspect_string(w, h, expected):
+    assert cc.aspect_string(w, h) == expected
+
+
+@responses.activate
+def test_generate_caption_minifies_and_strips_fences():
+    responses.add(responses.POST, "http://llm.test/v1/chat/completions", status=200,
+                  json={"choices": [{"message": {"content": '```json\n{"a": 1}\n```'}}]})
+    out = cc.generate_caption("SYS\n[USER]\nR={{ratio}} I={{original_prompt}}", idea="x",
+                              ratio="1:1", base_url="http://llm.test/v1", model="m")
+    assert out == '{"a":1}'
+    body = json.loads(responses.calls[0].request.body)
+    assert body["messages"][0]["content"] == "SYS"
+    assert body["messages"][1]["content"] == "R=1:1 I=x"
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@responses.activate
+def test_generate_caption_rejects_non_json():
+    responses.add(responses.POST, "http://llm.test/v1/chat/completions", status=200,
+                  json={"choices": [{"message": {"content": "sure, here you go"}}]})
+    with pytest.raises(cc.ComfyUIError):
+        cc.generate_caption("S[USER]{{original_prompt}}", idea="x", ratio="1:1",
+                            base_url="http://llm.test/v1", model="m")
