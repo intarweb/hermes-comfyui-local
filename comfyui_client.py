@@ -78,8 +78,12 @@ SIZE_NODE_CLASSES = (
 )
 
 # Prompt encoders beyond plain CLIPTextEncode: class -> (prompt key, negative key).
+# PrimitiveStringMultiline is the string-primitive the Ideogram 4.6 template
+# family uses to hold the raw prompt (fed by wire into Ideogram46MagicPrompt /
+# CLIPTextEncode), so it must be discoverable like any other prompt source.
 PROMPT_NODE_CLASSES = {
     "CLIPTextEncode": ("text", None),
+    "PrimitiveStringMultiline": ("value", None),
     "TextEncodeQwenImage21": ("prompt", "negative_prompt"),
 }
 
@@ -123,12 +127,20 @@ def infer_workflow_spec(workflow: Dict[str, Any]) -> Dict[str, Any]:
             seed_fields.append((node_id, "seed"))
         if cls == "RandomNoise" and "noise_seed" in inputs:
             seed_fields.append((node_id, "noise_seed"))
+        if cls == "Ideogram46MagicPrompt" and "seed" in inputs:
+            seed_fields.append((node_id, "seed"))
 
     if prompt_node is None:
         for node_id, node in iter_nodes(workflow):
-            if node.get("class_type") == "CLIPTextEncode":
-                prompt_node = (node_id, "text")
-                break
+            if node.get("class_type") != "CLIPTextEncode":
+                continue
+            # The fallback must respect the same _is_link guard as the map
+            # above: a CLIPTextEncode whose text is wired (e.g. fed from a
+            # prompt-rewrite node) is not an injectable target.
+            if _is_link((node.get("inputs") or {}).get("text")):
+                continue
+            prompt_node = (node_id, "text")
+            break
 
     return {
         "prompt": prompt_node,
@@ -252,7 +264,12 @@ def generate_caption(
 
 
 def first_output_image(result: Dict[str, Any]) -> Tuple[str, str, str]:
-    """Return ``(filename, subfolder, type)`` of the first output image in a run."""
+    """Return ``(filename, subfolder, type)`` of the first **output** image in a run.
+
+    History entries can also carry ``temp`` images (preview nodes such as
+    PreviewAny); those are never the render the caller asked for, so only
+    entries typed ``output`` are considered.
+    """
     outputs = result.get("outputs") if isinstance(result, dict) else None
     if not isinstance(outputs, dict):
         raise ComfyUIError("ComfyUI result missing outputs")
@@ -262,16 +279,18 @@ def first_output_image(result: Dict[str, Any]) -> Tuple[str, str, str]:
         images = node_output.get("images")
         if not isinstance(images, list) or not images:
             continue
-        first = images[0]
-        if not isinstance(first, dict):
-            continue
-        filename = str(first.get("filename") or "").strip()
-        if filename:
-            return (
-                filename,
-                str(first.get("subfolder") or ""),
-                str(first.get("type") or "output"),
-            )
+        for first in images:
+            if not isinstance(first, dict):
+                continue
+            if str(first.get("type") or "output") != "output":
+                continue
+            filename = str(first.get("filename") or "").strip()
+            if filename:
+                return (
+                    filename,
+                    str(first.get("subfolder") or ""),
+                    "output",
+                )
     raise ComfyUIError("ComfyUI outputs contained no images")
 
 

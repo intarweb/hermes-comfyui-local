@@ -130,29 +130,41 @@ def _workflow_catalog() -> Dict[str, Dict[str, Any]]:
 
 
 def _resolve_model(requested: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
-    """Pick a workflow id + its spec. Precedence: requested > env > config > default."""
+    """Pick a workflow id + its spec. Precedence: requested > env > config > default.
+
+    Raises ``KeyError`` when an **explicit** choice (the requested model, or an
+    env/config override) names a workflow that does not exist. Falling back to
+    the default behind the caller's back turns a typo into a silently wrong
+    render, so the strict error is the correct behavior. Only when nothing was
+    requested at all does the default apply.
+    """
     catalog = _workflow_catalog()
     if not catalog:
         raise KeyError("no ComfyUI workflows found")
 
-    candidates: List[str] = []
+    explicit: List[str] = []
     if requested:
-        candidates.append(requested.strip())
+        explicit.append(requested.strip())
     env_override = (os.environ.get("COMFYUI_IMAGE_WORKFLOW") or "").strip()
     if env_override:
-        candidates.append(env_override)
+        explicit.append(env_override)
     cfg = _load_comfy_config()
     for key in ("model", "workflow"):
         val = cfg.get(key)
         if isinstance(val, str) and val.strip():
-            candidates.append(val.strip())
+            explicit.append(val.strip())
 
-    for candidate in candidates:
-        if candidate in catalog:
-            return candidate, catalog[candidate]
-        stem = Path(candidate).stem
-        if stem in catalog:
-            return stem, catalog[stem]
+    if explicit:
+        for candidate in explicit:
+            if candidate in catalog:
+                return candidate, catalog[candidate]
+            stem = Path(candidate).stem
+            if stem in catalog:
+                return stem, catalog[stem]
+        raise KeyError(
+            f"ComfyUI workflow not found: {explicit[0]!r} "
+            f"(available: {', '.join(sorted(catalog))})"
+        )
 
     if DEFAULT_MODEL in catalog:
         return DEFAULT_MODEL, catalog[DEFAULT_MODEL]
