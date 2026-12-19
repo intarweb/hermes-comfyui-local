@@ -29,26 +29,38 @@ try:
     from .comfyui_client import (
         ComfyUIClient,
         ComfyUIError,
+        apply_placeholders_to_spec,
         aspect_to_size,
         discover_workflows,
         aspect_string,
+        find_placeholders,
         first_output_image,
         generate_caption,
+        has_resolution_selector,
         infer_workflow_spec,
+        inject_aspect_preset,
+        inject_placeholders,
         inject_workflow,
+        prepare_input_image,
         read_workflow,
     )
 except ImportError:  # pragma: no cover - exercised only outside a package context
     from comfyui_client import (
         ComfyUIClient,
         ComfyUIError,
+        apply_placeholders_to_spec,
         aspect_to_size,
         discover_workflows,
         aspect_string,
+        find_placeholders,
         first_output_image,
         generate_caption,
+        has_resolution_selector,
         infer_workflow_spec,
+        inject_aspect_preset,
+        inject_placeholders,
         inject_workflow,
+        prepare_input_image,
         read_workflow,
     )
 
@@ -186,6 +198,32 @@ class ComfyUIImageGenProvider(ImageGenProvider):
     def is_available(self) -> bool:
         return ComfyUIClient(_comfy_host(), _comfy_api_key(), timeout=5).check_server()
 
+    def capabilities(self) -> Dict[str, Any]:
+        """Modalities supported by the resolved workflow.
+
+        Workflows that carry a ``__INPUT_IMAGE__`` placeholder accept exactly
+        one reference image (the Ideogram 4.6 edit template); everything else
+        is text-to-image only.
+        """
+        caps: Dict[str, Any] = {
+            "modalities": ["text"],
+            "max_reference_images": 0,
+        }
+        # Describe the PROVIDER, not just the default workflow: as long as
+        # the catalog contains an edit workflow, the tool schema must expose
+        # image_url so the agent can route edits (the generate() call picks
+        # the edit template at resolve time).
+        try:
+            for model_id, spec in _workflow_catalog().items():
+                workflow = read_workflow(str(spec.get("path")))
+                if find_placeholders(workflow).get("input_image"):
+                    caps["modalities"] = ["text", "image"]
+                    caps["max_reference_images"] = 1
+                    break
+        except Exception:  # not resolvable -> plain text-to-image
+            pass
+        return caps
+
     def list_models(self) -> List[Dict[str, Any]]:
         return [
             {
@@ -229,6 +267,15 @@ class ComfyUIImageGenProvider(ImageGenProvider):
 
         try:
             requested = str(kwargs.get("model")).strip() if kwargs.get("model") else None
+            # Edit routing: an image reference without an explicit workflow
+            # picks the bundled edit template when one exists in the catalog.
+            if not requested and (kwargs.get("image_url") or kwargs.get("reference_image_urls")):
+                edit_ids = [
+                    mid for mid, spec in _workflow_catalog().items()
+                    if spec.get("input_image")
+                ]
+                if edit_ids:
+                    requested = sorted(edit_ids)[0]
             model_id, spec = _resolve_model(requested)
         except KeyError as exc:
             return error_response(
@@ -273,11 +320,35 @@ class ComfyUIImageGenProvider(ImageGenProvider):
                 aspect_ratio=aspect,
             )
 
-        # Re-infer if the cached spec lacks a prompt target (defensive).
+        # Re-infer if the cached spec lacks a prompt target (defensive), then
+        # let literal __PROMPT__/__INPUT_IMAGE__ placeholders take priority
+        # over class-based discovery (which remains the fallback).
         if not spec.get("prompt"):
-            spec = infer_workflow_spec(workflow)
+            spec = {**spec, **infer_workflow_spec(workflow)}
+        spec = apply_placeholders_to_spec(spec, workflow)
+        is_edit = bool(spec.get("input_image"))
+        if is_edit and not kwargs.get("image_url"):
+            return error_response(
+                error=(
+                    f"Workflow {model_id} is an image-edit template: pass "
+                    "image_url with a reference image"
+                ),
+                error_type="validation_error",
+                provider=self.name,
+                model=model_id,
+                prompt=prompt,
+                aspect_ratio=aspect,
+            )
 
+        # ResolutionSelector workflows compute their own canvas size; inject
+        # the aspect preset instead of pixel width/height. Never inject size
+        # in edit mode — the reference image fixes the dimensions.
+        if has_resolution_selector(workflow) or is_edit:
+            workflow = inject_aspect_preset(workflow, aspect)
+        # width/height below are the aspect_to_size echo for the response
+        # extras (the actual canvas comes from the selector / reference image).
         width, height = aspect_to_size(aspect, int(spec.get("base_size", 1024)))
+
         render_prompt = str(prompt).strip()
         if spec.get("caption_template"):
             cap = _caption_config()
@@ -312,14 +383,45 @@ class ComfyUIImageGenProvider(ImageGenProvider):
                     prompt=prompt,
                     aspect_ratio=aspect,
                 )
+        # Edit mode: prepare (EXIF-orient + 2 MP / 32px cap) and upload the
+        # reference image, then fill the __INPUT_IMAGE__ placeholder with the
+        # server-side name. Placeholder injection takes priority; class-based
+        # discovery remains the fallback for prompt/image targets without
+        # placeholders (handled by inject_workflow below).
+        uploaded_name: Optional[str] = None
+        if is_edit:
+            image_source = str(kwargs.get("image_url") or "").strip()
+            try:
+                prepared_path = prepare_input_image(image_source)
+                uploaded_name = client.upload_image(prepared_path)
+            except (ComfyUIError, OSError, ValueError) as exc:
+                return error_response(
+                    error=f"Failed to upload reference image: {exc}",
+                    error_type="api_error",
+                    provider=self.name,
+                    model=model_id,
+                    prompt=prompt,
+                    aspect_ratio=aspect,
+                )
         try:
-            prepared = inject_workflow(
+            # Placeholder pass first: __PROMPT__/__INPUT_IMAGE__ take priority
+            # over class-based discovery. When the placeholder targets exist,
+            # the class pass below rewrites the same value idempotently (same
+            # node, same field); when they do not, the class pass is the only
+            # writer. Either way, seeds always come from the class pass.
+            prepared = inject_placeholders(
                 workflow,
+                prompt=render_prompt,
+                input_image=uploaded_name,
+            )
+            class_spec = {k: v for k, v in spec.items() if k != "input_image"}
+            prepared = inject_workflow(
+                prepared,
                 prompt=render_prompt,
                 width=width,
                 height=height,
                 seed=kwargs.get("seed"),
-                spec=spec,
+                spec=class_spec,
                 negative_prompt=str(kwargs.get("negative_prompt") or ""),
             )
         except Exception as exc:
@@ -359,11 +461,16 @@ class ComfyUIImageGenProvider(ImageGenProvider):
         # Save into Hermes's image cache and return the ABSOLUTE PATH. Hermes's
         # delivery layer emits a `MEDIA:<abs-path>` tag for local files, which
         # the webui renders inline; a markdown `![](path)` would show as raw text.
-        from agent.provider_media import cache_dir
+        # core exposes no bytes-level image saver, but provider_media.save_bytes
+        # writes into the same cache/generated/images tree as save_b64_image.
+        from agent import provider_media
 
-        out_dir = cache_dir("images")
-        out_path = out_dir / f"comfyui_{model_id}_{prompt_id[:8]}.png"
-        out_path.write_bytes(image_bytes)
+        out_path = provider_media.save_bytes(
+            f"{provider_media.GENERATED_SUBDIR}/images",
+            image_bytes,
+            prefix=f"comfyui_{model_id}_{prompt_id[:8]}",
+            extension="png",
+        )
 
         return success_response(
             image=str(out_path),

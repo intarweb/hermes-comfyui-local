@@ -60,6 +60,24 @@ def _install_agent_stub() -> None:
         _CACHE_DIR.mkdir(parents=True, exist_ok=True)
         return _CACHE_DIR
 
+    # Minimal stand-in for agent.provider_media (the real core module is absent
+    # in a bare test env). Mirrors the live save_bytes contract: unique filename
+    # <prefix>_<timestamp>_<uuid8>.<ext> inside the image cache dir.
+    pm = types.ModuleType("agent.provider_media")
+    pm.GENERATED_SUBDIR = "generated"
+
+    def _save_bytes(kind, raw, *, prefix, extension):
+        import datetime
+        import uuid
+
+        _images_cache_dir()
+        name = f"{prefix}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}.{extension}"
+        path = _CACHE_DIR / name
+        path.write_bytes(raw)
+        return path
+
+    pm.save_bytes = _save_bytes
+
     igp.ImageGenProvider = ImageGenProvider
     igp.resolve_aspect_ratio = resolve_aspect_ratio
     igp.success_response = success_response
@@ -67,8 +85,10 @@ def _install_agent_stub() -> None:
     igp._images_cache_dir = _images_cache_dir
 
     agent.image_gen_provider = igp
+    agent.provider_media = pm
     sys.modules["agent"] = agent
     sys.modules["agent.image_gen_provider"] = igp
+    sys.modules["agent.provider_media"] = pm
 
 
 def _install_hermes_cli_stub() -> None:

@@ -77,6 +77,8 @@ Clean, comment-free API-format graphs in [`workflows/`](workflows):
 | `krea2_turbo_txt2img` | Krea 2 Turbo (int8) | photoreal, ~12 s · Krea 2 Community License |
 | `qwen_image_2_1_txt2img` | Qwen-Image 2.1 (int8) | strong prompt adherence, ~18 s |
 | `ideogram4_txt2img` | Ideogram 4 (int8) | best text/typography, ~40 s · needs `caption:` |
+| `ideogram46_t2i` | Ideogram 4.6 Dev (int8) | text/typography + edits, magic prompt in-graph, ~30-45 s · no `caption:` needed |
+| `ideogram46_edit` | Ideogram 4.6 Dev (int8) | image editing via `image_url` (EXIF-aware, 2 MP cap, snapback keeps untouched pixels) |
 | `flux_dev_txt2img` | Flux Dev (`UNETLoader` + `flux1-dev`) | legacy |
 | `sdxl_txt2img` | SDXL (`CheckpointLoaderSimple`) | needs an SDXL checkpoint |
 | `sd15_txt2img` | SD 1.5 | smallest / fastest |

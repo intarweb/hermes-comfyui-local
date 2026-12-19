@@ -12,7 +12,10 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import mimetypes
+import os
 import random
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -26,18 +29,97 @@ logger = logging.getLogger(__name__)
 DEFAULT_HOST = "http://127.0.0.1:8188"
 DEFAULT_TIMEOUT = 600.0
 
+# Pillow is optional: it enables EXIF fix-up + the 2 MP / 32px cap on input
+# images. Without it, input images upload untouched (same fallback as the
+# reference bridge).
+HAVE_PIL = False
+try:
+    from PIL import Image, ImageOps
+
+    HAVE_PIL = True
+except ImportError:  # pragma: no cover - depends on the host env
+    Image = ImageOps = None  # type: ignore[assignment]
+
 
 class ComfyUIError(RuntimeError):
     """Any failure talking to ComfyUI or preparing a workflow for it."""
 
 
 def _random_seed() -> int:
-    return random.randint(0, 2**32 - 1)
+    # 48 bits matches ComfyUI's own seed widgets and the Ideogram 4.6
+    # reference bridge; a full 2^32 space is small enough to collide across
+    # long sessions.
+    return random.randint(0, 2**48 - 1)
 
 
 def _is_link(value: Any) -> bool:
     """True if a node input is wired to another node: ``[<from_node_id>, <slot>]``."""
     return isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+
+
+# Literal placeholder values a template can carry so injection does not have
+# to rely on node-class discovery. Placeholder targets take priority over
+# class-based discovery (which remains the fallback).
+PROMPT_PLACEHOLDER = "__PROMPT__"
+INPUT_IMAGE_PLACEHOLDER = "__INPUT_IMAGE__"
+
+# Hermes aspect name -> ComfyUI ResolutionSelector preset (Ideogram 4.6
+# template family). megapixels/multiple inputs are never touched.
+# NOTE: names must match the node's live option list exactly — the 4.6 fork
+# exposes "3:2 (Photo)", not the upstream "3:2 (Landscape Photo)".
+ASPECT_PRESETS = {
+    "portrait": "2:3 (Portrait Photo)",
+    "landscape": "3:2 (Photo)",
+    "square": "1:1 (Square)",
+}
+
+MAX_INPUT_MEGAPIXELS = 2.0
+INPUT_SIZE_GRID = 32
+
+
+def find_placeholders(workflow: Dict[str, Any]) -> Dict[str, Optional[Tuple[str, str]]]:
+    """Locate literal ``__PROMPT__`` / ``__INPUT_IMAGE__`` inputs in a workflow.
+
+    Returns ``{"prompt": (node_id, field) | None, "input_image": ... | None}``.
+    """
+    prompt: Optional[Tuple[str, str]] = None
+    input_image: Optional[Tuple[str, str]] = None
+    for node_id, node in iter_nodes(workflow):
+        for field, value in (node.get("inputs") or {}).items():
+            if not isinstance(value, str):
+                continue
+            if prompt is None and value.strip() == PROMPT_PLACEHOLDER:
+                prompt = (node_id, field)
+            elif input_image is None and value.strip() == INPUT_IMAGE_PLACEHOLDER:
+                input_image = (node_id, field)
+    return {"prompt": prompt, "input_image": input_image}
+
+
+def prepare_input_image(source: str) -> str:
+    """Return a path ready to upload: EXIF-oriented, capped at 2 MP on a 32px grid.
+
+    Ideogram 4.6 reference images must stay small and grid-aligned or the
+    render degrades; EXIF orientation is applied first so phone photos land
+    upright. Falls back to the untouched file when Pillow is unavailable.
+    """
+    src = Path(source)
+    if not HAVE_PIL:
+        return str(src)
+    img = Image.open(src)
+    img = ImageOps.exif_transpose(img)
+    w, h = img.size
+    if (w * h) / 1e6 > MAX_INPUT_MEGAPIXELS:
+        scale = (MAX_INPUT_MEGAPIXELS * 1e6 / (w * h)) ** 0.5
+        w, h = int(w * scale), int(h * scale)
+    w -= w % INPUT_SIZE_GRID
+    h -= h % INPUT_SIZE_GRID
+    if (w, h) != img.size:
+        img = img.resize((w, h), Image.Resampling.LANCZOS)
+    fd, tmp = tempfile.mkstemp(suffix=".png", prefix="comfyui_input_")
+    os.close(fd)
+    img.save(tmp, "PNG")
+    img.close()
+    return tmp
 
 
 def strip_non_nodes(workflow: Dict[str, Any]) -> Dict[str, Any]:
@@ -335,6 +417,36 @@ class ComfyUIClient:
         except requests.RequestException:
             return False
 
+    def upload_image(self, image_path: str, *, overwrite: bool = True) -> str:
+        """POST an input image to ``/upload/image`` and return its server-side name.
+
+        The same name is what a LoadImage node's ``image`` input expects.
+        Multipart fields follow the reference bridge: ``image`` + ``overwrite``.
+        """
+        path = Path(image_path)
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        try:
+            with path.open("rb") as fh:
+                resp = requests.post(
+                    f"{self.host}/upload/image",
+                    files={"image": (path.name, fh, mime)},
+                    data={"overwrite": "true" if overwrite else "false"},
+                    timeout=120,
+                )
+        except requests.RequestException as exc:
+            raise ComfyUIError(f"ComfyUI image upload failed: {exc}") from exc
+        if resp.status_code >= 400:
+            raise ComfyUIError(
+                f"ComfyUI image upload failed ({resp.status_code}): {resp.text[:300]}"
+            )
+        try:
+            name = resp.json()["name"]
+        except (KeyError, ValueError) as exc:
+            raise ComfyUIError(
+                f"ComfyUI image upload returned unexpected payload: {resp.text[:300]}"
+            ) from exc
+        return str(name)
+
     def submit(self, workflow: Dict[str, Any]) -> str:
         """Queue a workflow and return its ``prompt_id``.
 
@@ -419,6 +531,11 @@ def discover_workflows(plugin_workflow_dir: Path) -> Dict[str, Dict[str, Any]]:
             except Exception:
                 continue
             spec = infer_workflow_spec(data)
+            # Surface placeholder targets in the spec so catalog consumers can
+            # route on them (e.g. an __INPUT_IMAGE__ placeholder = edit graph).
+            placeholders = find_placeholders(data)
+            if placeholders.get("input_image"):
+                spec["input_image"] = placeholders["input_image"]
             caption = caption_template_path(path)
             if caption:
                 spec["caption_template"] = str(caption)
@@ -448,3 +565,82 @@ def read_workflow(path: str) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ComfyUIError(f"workflow JSON must be an object: {path}")
     return data
+
+
+def has_resolution_selector(workflow: Dict[str, Any]) -> bool:
+    """True if the graph picks its canvas size via a ResolutionSelector node.
+
+    Such workflows must not have width/height injected: the selector computes
+    aligned dimensions itself and the downstream nodes read them over wires.
+    """
+    return any(
+        node.get("class_type") == "ResolutionSelector"
+        for node_id, node in iter_nodes(workflow)
+    )
+
+
+def inject_aspect_preset(
+    workflow: Dict[str, Any], aspect: str, preset_map: Optional[Dict[str, str]] = None
+) -> Dict[str, Any]:
+    """Return a copy of ``workflow`` with ResolutionSelector aspect presets applied.
+
+    ``aspect`` is a Hermes aspect name (portrait/landscape/square); the mapping
+    to the selector's ``aspect_ratio`` input uses ``preset_map`` (defaults to
+    :data:`ASPECT_PRESETS`, the Ideogram 4.6 presets). ``megapixels`` and
+    ``multiple`` inputs are never touched.
+    """
+    wf = copy.deepcopy(workflow)
+    presets = preset_map if preset_map is not None else ASPECT_PRESETS
+    preset = presets.get(aspect)
+    for node_id, node in iter_nodes(wf):
+        if node.get("class_type") != "ResolutionSelector":
+            continue
+        inputs = node.setdefault("inputs", {})
+        if not _is_link(inputs.get("aspect_ratio")) and preset:
+            inputs["aspect_ratio"] = preset
+    return wf
+
+
+def inject_placeholders(
+    workflow: Dict[str, Any],
+    *,
+    prompt: str,
+    input_image: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return a copy of ``workflow`` with ``__PROMPT__`` / ``__INPUT_IMAGE__`` filled.
+
+    Placeholder injection never overwrites a wired input — only the literal
+    placeholder is replaced, so links from prompt-rewrite / switch nodes are
+    preserved. A ``__PROMPT__`` placeholder that is never replaced (missing
+    prompt) raises.
+    """
+    wf = copy.deepcopy(workflow)
+    placeholders = find_placeholders(wf)
+    prompt_target = placeholders["prompt"]
+    if prompt_target:
+        wf[prompt_target[0]]["inputs"][prompt_target[1]] = prompt
+    image_target = placeholders["input_image"]
+    if image_target:
+        if input_image is None:
+            raise ComfyUIError(
+                "Workflow expects an input image (__INPUT_IMAGE__) but none was provided"
+            )
+        wf[image_target[0]]["inputs"][image_target[1]] = input_image
+    return wf
+
+
+def apply_placeholders_to_spec(
+    spec: Dict[str, Any], workflow: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Return ``spec`` with placeholder-derived prompt/image targets applied.
+
+    Placeholder targets take priority over class-based discovery; discovery
+    results are kept as the fallback when a placeholder is absent.
+    """
+    placeholders = find_placeholders(workflow)
+    spec = dict(spec)
+    if placeholders["prompt"]:
+        spec["prompt"] = placeholders["prompt"]
+    if placeholders["input_image"]:
+        spec["input_image"] = placeholders["input_image"]
+    return spec

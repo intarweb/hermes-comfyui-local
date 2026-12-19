@@ -1,5 +1,5 @@
 name: hermes-comfyui-local
-version: 0.2.0
+version: 0.3.0
 description: >
   Local ComfyUI text-to-image backend for Hermes. Registers a single image-gen
   provider so the native image_generate tool renders through a local ComfyUI
