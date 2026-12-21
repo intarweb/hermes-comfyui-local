@@ -46,7 +46,7 @@ image_gen:
     timeout: 600                  # seconds
     caption:                      # only needed for caption-driven workflows (Ideogram 4)
       base_url: http://bifrost:8080/v1   # any OpenAI-compatible endpoint
-      model: vllm/Qwen3.8-27B
+      model: vllm/main-model
       api_key: ${OPENAI_API_KEY}         # falls back to OPENAI_API_KEY
       headers:                           # optional extra request headers
         x-bf-passthrough-extra-params: "true"
