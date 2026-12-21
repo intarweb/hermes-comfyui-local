@@ -347,9 +347,9 @@ class ComfyUIImageGenProvider(ImageGenProvider):
         # Save into Hermes's image cache and return the ABSOLUTE PATH. Hermes's
         # delivery layer emits a `MEDIA:<abs-path>` tag for local files, which
         # the webui renders inline; a markdown `![](path)` would show as raw text.
-        from agent.image_gen_provider import _images_cache_dir
+        from agent.provider_media import cache_dir
 
-        out_dir = _images_cache_dir()
+        out_dir = cache_dir("images")
         out_path = out_dir / f"comfyui_{model_id}_{prompt_id[:8]}.png"
         out_path.write_bytes(image_bytes)
 
